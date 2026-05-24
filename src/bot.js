@@ -8,8 +8,8 @@ import ws from "ws";
 // ── Config ────────────────────────────────────────────────────────────────────
 const API_ID = parseInt(process.env.TELEGRAM_API_ID);
 const API_HASH = process.env.TELEGRAM_API_HASH;
-const PHONE_NUMBER = process.env.TELEGRAM_PHONE;        // e.g. +919876543210
-const TELEGRAM_PASSWORD = process.env.TELEGRAM_PASSWORD || ""; // 2FA if enabled
+const PHONE_NUMBER = process.env.TELEGRAM_PHONE;
+const TELEGRAM_2FA_PASSWORD = process.env.TELEGRAM_2FA_PASSWORD; // your 2FA password
 const SESSION_STRING = process.env.TELEGRAM_SESSION || "";
 const NVIDIA_API_KEY = process.env.NVIDIA_API_KEY;
 const SUPABASE_URL = process.env.SUPABASE_URL;
@@ -68,29 +68,24 @@ async function getAutoReplySettings() {
   };
 }
 
-// ── OTP store (Supabase) ──────────────────────────────────────────────────────
-// The login code Telegram sends will be saved to Supabase.
-// You paste it into the `telegram_otp` table, and the bot reads it.
+// ── OTP via Supabase ──────────────────────────────────────────────────────────
 async function waitForOTP() {
-  console.log("⏳ Waiting for OTP in Supabase `telegram_otp` table...");
-  console.log("   → Go to Supabase → Table Editor → telegram_otp");
-  console.log("   → Insert a row with the code Telegram sent you");
+  console.log("\n⏳ Waiting for OTP in Supabase `telegram_otp` table...");
+  console.log("   → Supabase → Table Editor → telegram_otp → Insert row → set code = <your code>\n");
 
-  // Poll every 3 seconds for up to 3 minutes
   for (let i = 0; i < 60; i++) {
     await new Promise((r) => setTimeout(r, 3000));
 
     const { data } = await supabase
       .from("telegram_otp")
-      .select("code")
+      .select("*")
       .order("created_at", { ascending: false })
       .limit(1)
       .single();
 
     if (data?.code) {
-      // Clear it so it's not reused
       await supabase.from("telegram_otp").delete().neq("id", 0);
-      console.log(`✅ Got OTP from Supabase: ${data.code}`);
+      console.log(`✅ Got OTP: ${data.code}`);
       return data.code.toString().trim();
     }
   }
@@ -158,9 +153,12 @@ async function main() {
   console.log("🤖 Telegram Auto-Reply Bot starting...");
   console.log(`🧠 AI: NVIDIA NIM → ${NVIDIA_MODEL}`);
 
-  if (!PHONE_NUMBER) {
-    throw new Error("❌ TELEGRAM_PHONE env var is not set! Add it in Railway Variables.");
-  }
+  // Validate required env vars up front
+  if (!PHONE_NUMBER) throw new Error("❌ TELEGRAM_PHONE env var missing!");
+  if (!TELEGRAM_2FA_PASSWORD) throw new Error("❌ TELEGRAM_2FA_PASSWORD env var missing! Set your Telegram 2FA password in Railway.");
+
+  console.log(`📱 Phone: ${PHONE_NUMBER}`);
+  console.log(`🔐 2FA password: SET ✓`);
 
   const savedSession = await loadSession();
   const stringSession = new StringSession(savedSession);
@@ -174,16 +172,27 @@ async function main() {
 
   await client.start({
     phoneNumber: () => PHONE_NUMBER,
-    password: () => TELEGRAM_PASSWORD,
-    phoneCode: () => waitForOTP(),   // reads from Supabase instead of terminal
-    onError: (err) => console.error("Auth error:", err),
+
+    // Called when Telegram asks for 2FA password
+    password: (hint) => {
+      console.log(`🔐 Telegram asked for 2FA password (hint: "${hint?.currentHint || "none"}")`);
+      return TELEGRAM_2FA_PASSWORD;
+    },
+
+    // Called when Telegram sends an SMS/app code
+    phoneCode: () => waitForOTP(),
+
+    onError: (err) => {
+      // Log but don't swallow — let it surface so we know what's wrong
+      console.error("⚠️  Auth error:", err.message);
+    },
   });
 
   console.log("✅ Connected to Telegram!");
 
   const newSession = client.session.save();
   await saveSession(newSession);
-  console.log("💾 Session saved to Supabase — no login needed on future restarts!");
+  console.log("💾 Session saved — no login needed on future restarts!\n");
 
   client.addEventHandler(markOnline, new NewMessage({ outgoing: true }));
   client.addEventHandler(handleNewMessage, new NewMessage({ incoming: true }));
@@ -194,7 +203,7 @@ async function main() {
     console.log(`[♥] ${checkIfOffline() ? "OFFLINE — auto-reply ON" : "ONLINE"} | Last active: ${sec}s ago`);
   }, 30_000);
 
-  console.log(`🚀 Bot live! Auto-reply after ${OFFLINE_THRESHOLD_MS / 1000}s offline\n`);
+  console.log(`🚀 Bot live! Auto-reply kicks in after ${OFFLINE_THRESHOLD_MS / 1000}s offline\n`);
   await new Promise(() => {});
 }
 
