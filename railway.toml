@@ -1,0 +1,7 @@
+# Railway will auto-detect this and use it for deployment
+# No build step needed — just runs node directly
+
+[deploy]
+startCommand = "node src/bot.js"
+healthcheckPath = ""
+restartPolicyType = "always"
