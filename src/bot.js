@@ -3,31 +3,25 @@ import { StringSession } from "telegram/sessions/index.js";
 import { NewMessage } from "telegram/events/index.js";
 import OpenAI from "openai";
 import { createClient } from "@supabase/supabase-js";
-import * as readline from "readline";
 import ws from "ws";
 
 // ── Config ────────────────────────────────────────────────────────────────────
 const API_ID = parseInt(process.env.TELEGRAM_API_ID);
 const API_HASH = process.env.TELEGRAM_API_HASH;
+const PHONE_NUMBER = process.env.TELEGRAM_PHONE;        // e.g. +919876543210
+const TELEGRAM_PASSWORD = process.env.TELEGRAM_PASSWORD || ""; // 2FA if enabled
 const SESSION_STRING = process.env.TELEGRAM_SESSION || "";
 const NVIDIA_API_KEY = process.env.NVIDIA_API_KEY;
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY;
-
-// How long (ms) without outgoing message before bot considers you offline
 const OFFLINE_THRESHOLD_MS = parseInt(process.env.OFFLINE_THRESHOLD_MS || "60000");
-
-// NVIDIA NIM model
 const NVIDIA_MODEL = process.env.NVIDIA_MODEL || "meta/llama-3.3-70b-instruct";
 
 // ── Clients ───────────────────────────────────────────────────────────────────
-
-// Fix for Node 20: pass ws as the WebSocket transport
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
   realtime: { transport: ws },
 });
 
-// NVIDIA NIM is OpenAI-compatible
 const nvidia = new OpenAI({
   apiKey: NVIDIA_API_KEY,
   baseURL: "https://integrate.api.nvidia.com/v1",
@@ -52,12 +46,11 @@ async function loadSession() {
   return data?.session || SESSION_STRING;
 }
 
-async function logMessage({ from, message, reply, wasOnline }) {
+async function logMessage({ from, message, reply }) {
   await supabase.from("message_logs").insert({
     from_user: from,
     message,
     auto_reply: reply,
-    user_was_online: wasOnline,
     created_at: new Date().toISOString(),
   });
 }
@@ -75,11 +68,39 @@ async function getAutoReplySettings() {
   };
 }
 
-// ── AI Reply via NVIDIA NIM ───────────────────────────────────────────────────
-async function generateReply(senderName, incomingText, settings) {
-  if (settings.away_message) {
-    return settings.away_message;
+// ── OTP store (Supabase) ──────────────────────────────────────────────────────
+// The login code Telegram sends will be saved to Supabase.
+// You paste it into the `telegram_otp` table, and the bot reads it.
+async function waitForOTP() {
+  console.log("⏳ Waiting for OTP in Supabase `telegram_otp` table...");
+  console.log("   → Go to Supabase → Table Editor → telegram_otp");
+  console.log("   → Insert a row with the code Telegram sent you");
+
+  // Poll every 3 seconds for up to 3 minutes
+  for (let i = 0; i < 60; i++) {
+    await new Promise((r) => setTimeout(r, 3000));
+
+    const { data } = await supabase
+      .from("telegram_otp")
+      .select("code")
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .single();
+
+    if (data?.code) {
+      // Clear it so it's not reused
+      await supabase.from("telegram_otp").delete().neq("id", 0);
+      console.log(`✅ Got OTP from Supabase: ${data.code}`);
+      return data.code.toString().trim();
+    }
   }
+
+  throw new Error("Timed out waiting for OTP (3 min). Restart and try again.");
+}
+
+// ── AI Reply ──────────────────────────────────────────────────────────────────
+async function generateReply(senderName, incomingText, settings) {
+  if (settings.away_message) return settings.away_message;
 
   const response = await nvidia.chat.completions.create({
     model: NVIDIA_MODEL,
@@ -94,71 +115,52 @@ async function generateReply(senderName, incomingText, settings) {
   return response.choices[0].message.content.trim();
 }
 
-// ── Online presence tracking ──────────────────────────────────────────────────
-function markOnline() {
-  lastOnlineAt = Date.now();
-}
-
-function checkIfOffline() {
-  return Date.now() - lastOnlineAt > OFFLINE_THRESHOLD_MS;
-}
+// ── Online presence ───────────────────────────────────────────────────────────
+function markOnline() { lastOnlineAt = Date.now(); }
+function checkIfOffline() { return Date.now() - lastOnlineAt > OFFLINE_THRESHOLD_MS; }
 
 // ── Message handler ───────────────────────────────────────────────────────────
 async function handleNewMessage(event) {
   const message = event.message;
-
-  // Only personal (private) chats
   if (!message.isPrivate) return;
 
-  // Don't reply to yourself
   const me = await client.getMe();
   if (message.senderId?.toString() === me.id?.toString()) return;
 
   const userOffline = checkIfOffline();
-
   const sender = await message.getSender();
   const senderName =
     [sender?.firstName, sender?.lastName].filter(Boolean).join(" ") ||
-    sender?.username ||
-    "Someone";
+    sender?.username || "Someone";
 
   const incomingText = message.text;
   if (!incomingText?.trim()) return;
 
   console.log(`[${new Date().toISOString()}] 📨 ${senderName}: "${incomingText}" | Offline: ${userOffline}`);
 
-  if (!userOffline) {
-    console.log("  → User is online, skipping auto-reply");
-    return;
-  }
+  if (!userOffline) { console.log("  → Online, skip"); return; }
 
   const settings = await getAutoReplySettings();
-  if (!settings.enabled) {
-    console.log("  → Auto-reply disabled in settings");
-    return;
-  }
+  if (!settings.enabled) { console.log("  → Auto-reply disabled"); return; }
 
   try {
     const reply = await generateReply(senderName, incomingText, settings);
     await client.sendMessage(message.chatId, { message: reply });
-    console.log(`  → Auto-replied: "${reply}"`);
-
-    await logMessage({ from: senderName, message: incomingText, reply, wasOnline: !userOffline });
+    console.log(`  → Replied: "${reply}"`);
+    await logMessage({ from: senderName, message: incomingText, reply });
   } catch (err) {
-    console.error("  → Failed to auto-reply:", err.message);
+    console.error("  → Reply failed:", err.message);
   }
-}
-
-// ── Auth prompt helper ────────────────────────────────────────────────────────
-async function promptInput(question) {
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  return new Promise((resolve) => rl.question(question, (ans) => { rl.close(); resolve(ans); }));
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 async function main() {
   console.log("🤖 Telegram Auto-Reply Bot starting...");
   console.log(`🧠 AI: NVIDIA NIM → ${NVIDIA_MODEL}`);
+
+  if (!PHONE_NUMBER) {
+    throw new Error("❌ TELEGRAM_PHONE env var is not set! Add it in Railway Variables.");
+  }
 
   const savedSession = await loadSession();
   const stringSession = new StringSession(savedSession);
@@ -171,9 +173,9 @@ async function main() {
   });
 
   await client.start({
-    phoneNumber: async () => promptInput("📱 Enter your phone number (with country code): "),
-    password: async () => promptInput("🔐 Enter your 2FA password (if any): "),
-    phoneCode: async () => promptInput("📲 Enter the Telegram code you received: "),
+    phoneNumber: () => PHONE_NUMBER,
+    password: () => TELEGRAM_PASSWORD,
+    phoneCode: () => waitForOTP(),   // reads from Supabase instead of terminal
     onError: (err) => console.error("Auth error:", err),
   });
 
@@ -181,33 +183,22 @@ async function main() {
 
   const newSession = client.session.save();
   await saveSession(newSession);
-  console.log("💾 Session saved to Supabase");
+  console.log("💾 Session saved to Supabase — no login needed on future restarts!");
 
-  // Any outgoing message = you're online
   client.addEventHandler(markOnline, new NewMessage({ outgoing: true }));
-
-  // Handle all incoming private messages
   client.addEventHandler(handleNewMessage, new NewMessage({ incoming: true }));
 
-  // Heartbeat: keep connection alive + log status every 30s
   setInterval(async () => {
-    try {
-      await client.getMe();
-    } catch {
-      console.warn("⚠️  Ping failed — reconnecting...");
-    }
-    const secSince = Math.round((Date.now() - lastOnlineAt) / 1000);
-    const offline = checkIfOffline();
-    console.log(`[♥ Heartbeat] ${offline ? "OFFLINE — auto-reply ON" : "ONLINE"} | Last active: ${secSince}s ago`);
+    try { await client.getMe(); } catch { console.warn("⚠️ Ping failed"); }
+    const sec = Math.round((Date.now() - lastOnlineAt) / 1000);
+    console.log(`[♥] ${checkIfOffline() ? "OFFLINE — auto-reply ON" : "ONLINE"} | Last active: ${sec}s ago`);
   }, 30_000);
 
-  console.log("🚀 Bot is live — listening 24/7!");
-  console.log(`📍 Auto-reply kicks in after ${OFFLINE_THRESHOLD_MS / 1000}s of inactivity\n`);
-
+  console.log(`🚀 Bot live! Auto-reply after ${OFFLINE_THRESHOLD_MS / 1000}s offline\n`);
   await new Promise(() => {});
 }
 
 main().catch((err) => {
-  console.error("💥 Fatal error:", err);
+  console.error("💥 Fatal:", err.message);
   process.exit(1);
 });
