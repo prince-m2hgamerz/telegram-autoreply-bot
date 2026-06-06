@@ -15,7 +15,7 @@ const NVIDIA_API_KEY = process.env.NVIDIA_API_KEY;
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY;
 const OFFLINE_THRESHOLD_MS = parseInt(process.env.OFFLINE_THRESHOLD_MS || "60000");
-const NVIDIA_MODEL = process.env.NVIDIA_MODEL || "meta/llama-3.3-70b-instruct";
+const NVIDIA_MODEL = process.env.NVIDIA_MODEL || "meta/llama-3.1-8b-instruct";
 
 // Max messages to remember per user (for context window)
 const MAX_HISTORY = 30;
@@ -155,6 +155,47 @@ async function generateReply(userId, senderName, incomingText, awayMessage) {
 function markOnline() { lastOnlineAt = Date.now(); }
 function checkIfOffline() { return Date.now() - lastOnlineAt > OFFLINE_THRESHOLD_MS; }
 
+// ── Per-user debounce (batch rapid messages, reply once) ──────────────────────
+const pendingReplies = new Map(); // userId → { timer, messages[], meta }
+
+function scheduleReply(userId, text, meta) {
+  if (pendingReplies.has(userId)) {
+    const pending = pendingReplies.get(userId);
+    clearTimeout(pending.timer);
+    pending.messages.push(text);
+  } else {
+    pendingReplies.set(userId, { messages: [text], meta });
+  }
+  const pending = pendingReplies.get(userId);
+  pending.timer = setTimeout(() => {
+    pendingReplies.delete(userId);
+    const combined = pending.messages.join("\n");
+    processReply(userId, combined, pending.meta);
+  }, 4000); // wait 4s for more messages before replying
+}
+
+async function processReply(userId, combinedText, { senderName, chatId, awayMessage, enabled }) {
+  if (!enabled) { console.log("  → Auto-reply disabled"); return; }
+  const startTime = Date.now();
+  try {
+    const reply = await generateReply(userId, senderName, combinedText, awayMessage);
+
+    const elapsed = Date.now() - startTime;
+    const targetDelay = Math.floor(Math.random() * 2000) + 1000; // 1–3s natural delay
+    const remaining = Math.max(0, targetDelay - elapsed);
+    if (remaining > 0) await new Promise((r) => setTimeout(r, remaining));
+
+    await client.sendMessage(chatId, { message: reply });
+    const totalTime = ((Date.now() - startTime) / 1000).toFixed(1);
+    console.log(`  → Replied in ${totalTime}s: "${reply}"`);
+
+    if (userId) await appendHistory(userId, "assistant", reply);
+    await logMessage({ from: senderName, userId, message: combinedText, reply });
+  } catch (err) {
+    console.error("  → Reply failed:", err.message);
+  }
+}
+
 // ── Message handler ───────────────────────────────────────────────────────────
 async function handleNewMessage(event) {
   const message = event.message;
@@ -186,33 +227,12 @@ async function handleNewMessage(event) {
   }
 
   const settings = await getSettings();
-  if (!settings.enabled) { console.log("  → Auto-reply disabled"); return; }
-
-  const startTime = Date.now();
-
-  try {
-    const reply = await generateReply(userId, senderName, incomingText, settings.away_message);
-
-    // Small random delay: 2–5 seconds to feel natural
-    const elapsed = Date.now() - startTime;
-    const targetDelay = Math.floor(Math.random() * 3000) + 2000; // 2000–5000ms
-    const remaining = Math.max(0, targetDelay - elapsed);
-    if (remaining > 0) await new Promise((r) => setTimeout(r, remaining));
-
-    await client.sendMessage(message.chatId, { message: reply });
-
-    const totalTime = ((Date.now() - startTime) / 1000).toFixed(1);
-    console.log(`  → Replied in ${totalTime}s: "${reply}"`);
-
-    // Save AI reply to history too
-    if (userId) {
-      await appendHistory(userId, "assistant", reply);
-    }
-
-    await logMessage({ from: senderName, userId, message: incomingText, reply });
-  } catch (err) {
-    console.error("  → Reply failed:", err.message);
-  }
+  scheduleReply(userId.toString(), incomingText, {
+    senderName,
+    chatId: message.chatId,
+    awayMessage: settings.away_message,
+    enabled: settings.enabled,
+  });
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
